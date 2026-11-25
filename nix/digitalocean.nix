@@ -76,11 +76,15 @@
     script = ''
       set -euo pipefail
       META="http://169.254.169.254/metadata/v1"
+      CURL="curl -sf --connect-timeout 3 --max-time 10"
 
       # Bring interface up so we can reach the metadata service
       ip link set ens3 up
+      # The metadata service needs a link-local source address. Without it,
+      # curl can hang indefinitely waiting for a source address to be chosen.
+      ip addr replace 169.254.0.1/16 dev ens3
       # Add link-local route to metadata service
-      ip route add 169.254.169.254/32 dev ens3 || true
+      ip route replace 169.254.169.254/32 dev ens3
       # Wait for link to be ready
       sleep 2
 
@@ -104,41 +108,41 @@
       }
 
       # Public interface (ens3)
-      IP4=$(curl -sf "$META/interfaces/public/0/ipv4/address")
-      MASK4=$(curl -sf "$META/interfaces/public/0/ipv4/netmask")
-      GW4=$(curl -sf "$META/interfaces/public/0/ipv4/gateway")
+      IP4=$($CURL "$META/interfaces/public/0/ipv4/address")
+      MASK4=$($CURL "$META/interfaces/public/0/ipv4/netmask")
+      GW4=$($CURL "$META/interfaces/public/0/ipv4/gateway")
       PREFIX=$(mask2prefix "$MASK4")
 
-      ip addr add "$IP4/$PREFIX" dev ens3 || true
+      ip addr replace "$IP4/$PREFIX" dev ens3 || true
       ip route replace default via "$GW4" dev ens3
 
       # Anchor IP (private network on public interface)
-      ANCHOR=$(curl -sf "$META/interfaces/public/0/anchor_ipv4/address" || true)
+      ANCHOR=$($CURL "$META/interfaces/public/0/anchor_ipv4/address" || true)
       if [ -n "$ANCHOR" ]; then
-        ANCHOR_MASK=$(curl -sf "$META/interfaces/public/0/anchor_ipv4/netmask")
+        ANCHOR_MASK=$($CURL "$META/interfaces/public/0/anchor_ipv4/netmask")
         ANCHOR_PREFIX=$(mask2prefix "$ANCHOR_MASK")
-        ip addr add "$ANCHOR/$ANCHOR_PREFIX" dev ens3 || true
+        ip addr replace "$ANCHOR/$ANCHOR_PREFIX" dev ens3 || true
       fi
 
       # IPv6
-      IP6=$(curl -sf "$META/interfaces/public/0/ipv6/address" || true)
+      IP6=$($CURL "$META/interfaces/public/0/ipv6/address" || true)
       if [ -n "$IP6" ]; then
-        GW6=$(curl -sf "$META/interfaces/public/0/ipv6/gateway")
-        ip -6 addr add "$IP6/64" dev ens3 || true
-        ip -6 route add default via "$GW6" dev ens3 || true
+        GW6=$($CURL "$META/interfaces/public/0/ipv6/gateway")
+        ip -6 addr replace "$IP6/64" dev ens3 || true
+        ip -6 route replace default via "$GW6" dev ens3 || true
       fi
 
       # Private interface (ens4) if present
-      PRIV_IP=$(curl -sf "$META/interfaces/private/0/ipv4/address" || true)
+      PRIV_IP=$($CURL "$META/interfaces/private/0/ipv4/address" || true)
       if [ -n "$PRIV_IP" ]; then
-        PRIV_MASK=$(curl -sf "$META/interfaces/private/0/ipv4/netmask")
+        PRIV_MASK=$($CURL "$META/interfaces/private/0/ipv4/netmask")
         PRIV_PREFIX=$(mask2prefix "$PRIV_MASK")
-        ip addr add "$PRIV_IP/$PRIV_PREFIX" dev ens4 || true
+        ip addr replace "$PRIV_IP/$PRIV_PREFIX" dev ens4 || true
         ip link set ens4 up || true
       fi
 
       # DNS
-      DNS=$(curl -sf "$META/dns/nameservers" | head -2)
+      DNS=$($CURL "$META/dns/nameservers" | head -2)
       : > /etc/resolv.conf
       for ns in $DNS; do
         echo "nameserver $ns" >> /etc/resolv.conf
