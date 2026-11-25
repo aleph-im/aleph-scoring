@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     # If a path is precised, it takes precedence over the private key string
     ETHEREUM_PRIVATE_KEY_PATH: Optional[Path] = None
     HTTP_REQUEST_TIMEOUT: float = 10.0
+    MAX_CONCURRENT_MEASUREMENTS: int = 10
+    LATENCY_SAMPLES: int = 3
+    ICMP_PING_COUNT: int = 9
+    DNS_CACHE_TTL_SECONDS: int = 900
+    METRICS_DAEMON_PERIOD_HOURS: int = 1
     LOGGING_LEVEL: int = logging.DEBUG
     SENTRY_DSN: Optional[HttpUrl] = None
     SENTRY_DSN_PATH: Optional[Path] = None

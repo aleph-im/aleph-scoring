@@ -3,10 +3,11 @@ import functools
 import logging
 import re
 import socket
+import statistics
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from ipaddress import IPv4Address, IPv6Address, IPv6Network
+from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 from random import shuffle
 from typing import (
     Any,
@@ -29,9 +30,10 @@ import aiohttp
 import pyasn
 from aleph.sdk import AlephHttpClient
 from aleph_message.models import ItemHash
+from cachetools import TTLCache
 from icmplib import async_ping
 from icmplib.exceptions import SocketPermissionError
-from pydantic import BaseModel, validator
+from pydantic import BaseModel, ValidationError, validator
 from urllib3.util import Url, parse_url
 
 from aleph_scoring.config import settings
@@ -46,6 +48,10 @@ from aleph_scoring.metrics.models import (
 from aleph_scoring.types.vm_type import VmType
 
 logger = logging.getLogger(__name__)
+
+_DNS_CACHE = TTLCache(
+    maxsize=4096, ttl=settings.DNS_CACHE_TTL_SECONDS
+)
 
 # Global variable used to aggregate the metrics over time
 MetricsLogKey = Literal["core_channel_nodes", "compute_resource_nodes"]
@@ -145,13 +151,19 @@ async def measure_http_latency(
     timeout_seconds=settings.HTTP_REQUEST_TIMEOUT,
     return_output: bool = False,
     return_json: bool = True,
-    expected_status: int = 200,
+    expected_status: Union[int, Tuple[int, ...]] = 200,
+    return_headers: bool = False,
 ) -> Tuple[Optional[float], Optional[Any]]:
+    latency: Optional[float] = None
+    output: Optional[Any] = None
+    accepted_statuses = (
+        expected_status if isinstance(expected_status, tuple) else (expected_status,)
+    )
     try:
         async with asyncio.timeout(timeout_seconds):
-            start = time.time()
+            start = time.perf_counter()
             async with session.get(url) as resp:
-                if resp.status != expected_status:
+                if resp.status not in accepted_statuses:
                     raise aiohttp.ClientResponseError(
                         resp.request_info,
                         resp.history,
@@ -160,18 +172,46 @@ async def measure_http_latency(
                     )
                 # Measure latency to the response headers, before reading the
                 # body, so body size does not skew the reading.
-                end = time.time()
-                if return_output:
-                    output = await resp.json() if return_json else await resp.text()
-                else:
-                    # Drain the body so the connection returns to the shared
-                    # keep-alive pool. Releasing an unread response closes the
-                    # connection, forcing a fresh handshake into the next
-                    # measurement's latency.
-                    await resp.read()
-                    output = None
+                latency = time.perf_counter() - start
+                try:
+                    if return_headers:
+                        output = resp.headers
+                        await resp.read()
+                    elif return_output:
+                        try:
+                            output = (
+                                await resp.json() if return_json else await resp.text()
+                            )
+                        except (ValueError, TypeError, aiohttp.ContentTypeError) as e:
+                            logger.debug(
+                                "Invalid response body from %s: %s: %s",
+                                url,
+                                type(e).__name__,
+                                e,
+                            )
+                            output = None
+                    else:
+                        # Drain the body so the connection returns to the shared
+                        # keep-alive pool. Releasing an unread response closes the
+                        # connection, forcing a fresh handshake into the next
+                        # measurement's latency.
+                        await resp.read()
+                except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
+                    logger.debug(
+                        "Error reading response body from %s: %s: %s",
+                        url,
+                        type(e).__name__,
+                        e,
+                    )
                 logger.debug("Success when fetching %s", url)
-                return end - start, output
+                return latency, output
+    except asyncio.TimeoutError:
+        # Headers can be valid even if the body read times out. Keep the
+        # latency measurement instead of discarding it.
+        if latency is not None:
+            logger.debug("Body read timed out for %s", url)
+            return latency, output
+        return None, None
     except (
         aiohttp.ClientResponseError,
         aiohttp.ClientConnectorError,
@@ -179,42 +219,49 @@ async def measure_http_latency(
         aiohttp.ClientOSError,
         ConnectionResetError,
         OSError,
-        asyncio.TimeoutError,
     ) as e:
         logger.debug("Error fetching %s: %s: %s", url, type(e).__name__, e)
         return None, None
 
 
-async def get_crn_version(
-    session: aiohttp.ClientSession, node_url: str
-) -> Optional[str]:
-    # Retrieve the CRN version from header `server`.
-    try:
-        async with asyncio.timeout(settings.HTTP_REQUEST_TIMEOUT):
-            async with session.get(node_url) as resp:
-                resp.raise_for_status()
-                if "Server" not in resp.headers:
-                    return None
-                for server in resp.headers.getall("Server"):
-                    version: List[str] = re.findall(r"^aleph-vm/(.*)$", server)
-                    if version and version[0]:
-                        return version[0]
-                else:
-                    return None
+async def measure_latency_samples(
+    session: aiohttp.ClientSession,
+    url: str,
+    *,
+    samples: Optional[int] = None,
+    **kwargs,
+) -> Tuple[Optional[float], Optional[Any]]:
+    """Measure latency multiple times and return the median and first output."""
+    sample_count = max(1, samples if samples is not None else settings.LATENCY_SAMPLES)
+    latencies: List[float] = []
+    output: Optional[Any] = None
+    for _ in range(sample_count):
+        latency, sample_output = await measure_http_latency(session, url, **kwargs)
+        if latency is None:
+            continue
+        latencies.append(latency)
+        if output is None:
+            output = sample_output
+    if not latencies:
+        return None, None
+    return statistics.median(latencies), output
 
-    except (
-        aiohttp.ClientResponseError,
-        aiohttp.ClientConnectorError,
-        aiohttp.ServerDisconnectedError,
-        aiohttp.ClientOSError,
-        ConnectionResetError,
-        OSError,
-        asyncio.TimeoutError,
-    ) as e:
-        logger.debug(
-            "Error fetching version from %s: %s: %s", node_url, type(e).__name__, e
-        )
+
+def get_crn_version_from_headers(headers: Optional[Any]) -> Optional[str]:
+    """Extract the aleph-vm version from a response Server header."""
+    if not headers:
         return None
+    if hasattr(headers, "getall"):
+        server_values = headers.getall("Server", [])
+    else:
+        server_values = [headers.get("Server")]
+    for server in server_values:
+        if not server:
+            continue
+        version: List[str] = re.findall(r"^aleph-vm/(.*)$", server)
+        if version and version[0]:
+            return version[0]
+    return None
 
 
 def get_url_domain(url: str) -> str:
@@ -222,23 +269,38 @@ def get_url_domain(url: str) -> str:
     return domain.split(":")[0]  # Remove port
 
 
-@functools.lru_cache(maxsize=2048)
-def get_ipv4(url: str) -> Optional[str]:
-    domain = get_url_domain(url)
+async def _resolve_domain(
+    domain: str, family: socket.AddressFamily, version: int
+) -> Optional[str]:
+    cache_key = (family, domain)
+    if cache_key in _DNS_CACHE:
+        return _DNS_CACHE[cache_key]
+
     try:
-        return socket.gethostbyname(domain)
-    except socket.gaierror:
-        return None
+        address = ip_address(domain)
+    except ValueError:
+        try:
+            addrinfo = await asyncio.get_running_loop().getaddrinfo(
+                domain, None, family=family
+            )
+            result = addrinfo[0][4][0] if addrinfo else None
+        except (socket.gaierror, OSError):
+            result = None
+    else:
+        result = str(address) if address.version == version else None
+
+    _DNS_CACHE[cache_key] = result
+    return result
 
 
-@functools.lru_cache(maxsize=2048)
-def get_ipv6(url: str) -> Optional[str]:
+async def get_ipv4(url: str) -> Optional[str]:
     domain = get_url_domain(url)
-    try:
-        addrinfo = socket.getaddrinfo(domain, None, socket.AF_INET6)
-        return addrinfo[0][4][0]
-    except socket.gaierror:
-        return None
+    return await _resolve_domain(domain, socket.AF_INET, 4)
+
+
+async def get_ipv6(url: str) -> Optional[str]:
+    domain = get_url_domain(url)
+    return await _resolve_domain(domain, socket.AF_INET6, 6)
 
 
 def get_executable_ipv6(
@@ -296,7 +358,7 @@ async def ping_vm(crn_url: str, vm_hash: ItemHash) -> Optional[float]:
     the latencies already measured for the node.
     """
     try:
-        crn_ipv6: Optional[str] = get_ipv6(crn_url)
+        crn_ipv6: Optional[str] = await get_ipv6(crn_url)
         if not crn_ipv6:
             return None
 
@@ -305,7 +367,9 @@ async def ping_vm(crn_url: str, vm_hash: ItemHash) -> Optional[float]:
             crn_ipv6_range=crn_ipv6_range, vm_type=VmType.microvm, item_hash=vm_hash
         )
 
-        min_response_time = await ping(vm_ipv6, count=1)
+        min_response_time = await ping(
+            vm_ipv6, count=max(1, settings.ICMP_PING_COUNT)
+        )
     except Exception:
         logger.warning(
             "Could not ping diagnostic VM for %s; ignoring ping latency",
@@ -326,10 +390,10 @@ async def ping_vm(crn_url: str, vm_hash: ItemHash) -> Optional[float]:
     return min_response_time
 
 
-def lookup_asn(
+async def lookup_asn(
     asn_db: pyasn.pyasn, url: str
 ) -> Union[Tuple[str, str], Tuple[None, None]]:
-    ip_addr = get_ipv4(url)
+    ip_addr = await get_ipv4(url)
     if ip_addr is None:
         logger.info("Could not determine IP address for %s", url)
         return None, None
@@ -370,32 +434,42 @@ async def get_ccn_metrics(
 ) -> CcnMetrics:
     """Fetch or measure the metrics of a Core Channel Node."""
     url = node_info.url.url
-    asn, as_name = lookup_asn(asn_db, url)
+    asn, as_name = await lookup_asn(asn_db, url)
 
     # Latency measurements must be sequential per node for accurate readings.
     # The metrics.json call returns both its latency and its content so the
     # node is only queried once for it.
     base_latency_ipv4 = (
-        await measure_http_latency(sessions.ipv4, f"{url}api/v0/info/public.json")
+        await measure_latency_samples(
+            sessions.ipv4, f"{url}api/v0/info/public.json"
+        )
     )[0]
-    metrics_latency, json_text = await measure_http_latency(
+    metrics_latency, json_text = await measure_latency_samples(
         sessions.any_ip,
         f"{url}metrics.json",
-        settings.HTTP_REQUEST_TIMEOUT,
         return_output=True,
     )
     aggregate_latency = (
-        await measure_http_latency(sessions.any_ip, CCN_AGGREGATE_PATH.format(url=url))
+        await measure_latency_samples(
+            sessions.any_ip, CCN_AGGREGATE_PATH.format(url=url)
+        )
     )[0]
     file_download_latency = (
-        await measure_http_latency(
+        await measure_latency_samples(
             sessions.any_ip, CCN_FILE_DOWNLOAD_PATH.format(url=url)
         )
     )[0]
 
-    if json_text is not None:
-        json_object = CcnApiMetricsResponse.parse_obj(json_text)
-    else:
+    try:
+        json_object = (
+            CcnApiMetricsResponse.parse_obj(json_text)
+            if json_text is not None
+            else CcnApiMetricsResponse()
+        )
+    except (ValidationError, ValueError, TypeError) as e:
+        logger.warning(
+            "Invalid metrics payload from %s: %s: %s", url, type(e).__name__, e
+        )
         json_object = CcnApiMetricsResponse()
     version = json_object.version()
 
@@ -460,6 +534,9 @@ async def fetch_node_config(
         ConnectionResetError,
         OSError,
         asyncio.TimeoutError,
+        ValueError,
+        TypeError,
+        AttributeError,
     ) as e:
         logger.debug("Error fetching config from %s: %s: %s", url, type(e).__name__, e)
         return NodeConfig()
@@ -476,7 +553,7 @@ async def fetch_supported_features(
                 resp.raise_for_status()
                 system_info_raw = await resp.json()
                 return system_info_raw["properties"]["cpu"].get("features", None)
-    except KeyError as e:
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
         logger.debug("Invalid response when fetching features from %s: %s", url, e)
         return None
     except (
@@ -570,30 +647,25 @@ async def _measure_crn_metrics(
 ) -> CrnMetrics:
     """Fetch or measure the metrics of a Compute Resource Node."""
     url = node_info.url.url
-    asn, as_name = lookup_asn(asn_db, url)
+    asn, as_name = await lookup_asn(asn_db, url)
 
     # Record the resolved IPs so IP stability can be scored over time
-    ipv4 = get_ipv4(url)
-    ipv6 = get_ipv6(url)
+    ipv4 = await get_ipv4(url)
+    ipv6 = await get_ipv6(url)
 
-    # Get the version (sequential with retry backoff)
-    version: Optional[str] = None
-    for attempt in range(3):
-        version = await get_crn_version(session=sessions.any_ip, node_url=url)
-        if version:
-            break
-        if attempt < 2:
-            await asyncio.sleep(2**attempt)
-
-    # Latency measurements over IPv6 (mandatory for CRNs)
-    base_latency = (
-        await measure_http_latency(
-            sessions.ipv6, f"{url}about/login", expected_status=401
-        )
-    )[0]
+    # The /about/login response carries the version in the Server header.
+    # Reuse the first probe for version and base latency instead of issuing a
+    # separate request with retries.
+    base_latency, base_headers = await measure_latency_samples(
+        sessions.ipv6,
+        f"{url}about/login",
+        expected_status=(200, 401, 403),
+        return_headers=True,
+    )
+    version = get_crn_version_from_headers(base_headers)
 
     diagnostic_vm_latency = (
-        await measure_http_latency(
+        await measure_latency_samples(
             sessions.ipv6,
             CRN_DIAGNOSTIC_VM_PATH.format(url=url),
             timeout_seconds=10,
@@ -609,7 +681,7 @@ async def _measure_crn_metrics(
         diagnostic_vm_ping_latency = None
 
     full_check_latency = (
-        await measure_http_latency(
+        await measure_latency_samples(
             sessions.ipv6, f"{url}status/check/fastapi", timeout_seconds=20
         )
     )[0]
@@ -617,8 +689,8 @@ async def _measure_crn_metrics(
         sessions.ipv6, url, timeout_seconds=5
     )
     base_latency_ipv4 = (
-        await measure_http_latency(
-            sessions.ipv4, f"{url}about/login", expected_status=401
+        await measure_latency_samples(
+            sessions.ipv4, f"{url}about/login", expected_status=(200, 401, 403)
         )
     )[0]
     node_config = await fetch_node_config(sessions.any_ip, url, timeout_seconds=5)
@@ -659,8 +731,6 @@ async def _measure_crn_metrics(
 M = TypeVar("M", bound=AlephNodeMetrics)
 
 
-MAX_CONCURRENT_MEASUREMENTS = 20
-
 
 async def collect_node_metrics(
     node_infos: Iterable[NodeInfo],
@@ -668,12 +738,16 @@ async def collect_node_metrics(
     # functools.partial before this is called, so the remaining signature is
     # (asn_db, node_info).
     metrics_function: Callable[[pyasn.pyasn, NodeInfo], Awaitable[M]],
+    semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Sequence[Union[M, BaseException]]:
     asn_db = get_asn_database()
     node_infos_list = list(node_infos)
     total = len(node_infos_list)
     completed = 0
-    semaphore = asyncio.Semaphore(MAX_CONCURRENT_MEASUREMENTS)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(
+            max(1, settings.MAX_CONCURRENT_MEASUREMENTS)
+        )
     lock = asyncio.Lock()
 
     async def tracked(node_info: NodeInfo) -> M:
@@ -699,9 +773,9 @@ async def collect_node_metrics(
 
 
 def _make_connector(family: socket.AddressFamily) -> aiohttp.TCPConnector:
-    # `limit` is kept above MAX_CONCURRENT_MEASUREMENTS so that idle keep-alive
+    # `limit` is kept above the concurrency limit so that idle keep-alive
     # connections (held for `keepalive_timeout`) do not starve new hosts: with
-    # limit_per_host=1, up to MAX_CONCURRENT_MEASUREMENTS hosts are active at
+    # limit_per_host=1, up to the configured number of hosts are active at
     # once while previously-measured connections linger in the pool.
     return aiohttp.TCPConnector(
         family=family,
@@ -713,6 +787,8 @@ def _make_connector(family: socket.AddressFamily) -> aiohttp.TCPConnector:
 
 async def collect_all_ccn_metrics(
     node_data: Dict[str, Any],
+    *,
+    semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Sequence[CcnMetrics | BaseException]:
     node_infos = list(get_api_node_urls(node_data))
     shuffle(node_infos)  # Avoid artifacts from the order in the list
@@ -730,12 +806,16 @@ async def collect_all_ccn_metrics(
         sessions = CcnSessions(ipv4=s_ipv4, any_ip=s_any)
         bound_fn = functools.partial(get_ccn_metrics, sessions=sessions)
         return await collect_node_metrics(
-            node_infos=node_infos, metrics_function=bound_fn
+            node_infos=node_infos,
+            metrics_function=bound_fn,
+            semaphore=semaphore,
         )
 
 
 async def collect_all_crn_metrics(
     node_data: Dict[str, Any],
+    *,
+    semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Sequence[CrnMetrics | BaseException]:
     node_infos = list(get_compute_resource_node_urls(node_data))
     shuffle(node_infos)  # Avoid artifacts from the order in the list
@@ -756,16 +836,33 @@ async def collect_all_crn_metrics(
         sessions = CrnSessions(ipv4=s_ipv4, ipv6=s_ipv6, any_ip=s_any)
         bound_fn = functools.partial(get_crn_metrics, sessions=sessions)
         return await collect_node_metrics(
-            node_infos=node_infos, metrics_function=bound_fn
+            node_infos=node_infos,
+            metrics_function=bound_fn,
+            semaphore=semaphore,
         )
 
 
 async def get_aleph_nodes() -> Dict:
-    async with AlephHttpClient(api_server=settings.NODE_DATA_HOST) as client:
-        return await client.fetch_aggregate(
-            address=settings.NODE_DATA_ADDR,
-            key="corechannel",
-        )
+    for attempt in range(3):
+        try:
+            async with asyncio.timeout(30):
+                async with AlephHttpClient(api_server=settings.NODE_DATA_HOST) as client:
+                    return await client.fetch_aggregate(
+                        address=settings.NODE_DATA_ADDR,
+                        key="corechannel",
+                    )
+        except Exception as e:
+            if attempt == 2:
+                raise
+            delay = 2**attempt
+            logger.warning(
+                "Could not fetch Aleph node data (attempt %d/3): %s; retrying in %ds",
+                attempt + 1,
+                e,
+                delay,
+            )
+            await asyncio.sleep(delay)
+    raise RuntimeError("unreachable")
 
 
 async def collect_server_metadata(asn_db: pyasn.pyasn) -> Tuple[str, int, str]:
@@ -776,24 +873,42 @@ async def collect_server_metadata(asn_db: pyasn.pyasn) -> Tuple[str, int, str]:
         """Get the public IPv4 of this system by calling a third-party service"""
         for ip4_service_url in IP4_SERVICE_URLS:
             try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(ip4_service_url) as resp:
-                        resp.raise_for_status()
-                        ip = await resp.text()
+                async with asyncio.timeout(settings.HTTP_REQUEST_TIMEOUT):
+                    async with aiohttp.ClientSession() as session:
+                        async with session.get(ip4_service_url) as resp:
+                            resp.raise_for_status()
+                            ip = await resp.text()
 
-                        if is_valid_ip4(ip):
-                            return ip
-                        else:
-                            raise ValueError(
-                                f"Response does not match IPv4 format: {ip}"
-                            )
-            except aiohttp.ClientConnectorError as error:
+                            if is_valid_ip4(ip):
+                                return ip
+                            else:
+                                raise ValueError(
+                                    f"Response does not match IPv4 format: {ip}"
+                                )
+            except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as error:
                 logger.warning(f"Could not connect to {ip4_service_url}: {error}")
                 continue
         else:
             raise ValueError("Could not determine public IPv4 address")
 
-    ip_address = await get_ip4_from_service()
+    ip_address = None
+    for attempt in range(3):
+        try:
+            ip_address = await get_ip4_from_service()
+            break
+        except Exception as e:
+            if attempt == 2:
+                raise
+            delay = 2**attempt
+            logger.warning(
+                "Could not determine public IPv4 (attempt %d/3): %s; retrying in %ds",
+                attempt + 1,
+                e,
+                delay,
+            )
+            await asyncio.sleep(delay)
+    if ip_address is None:
+        raise ValueError("Could not determine public IPv4 address")
     # lookup_asn does not work for localhost
     asn = asn_db.lookup(ip_address)[0]
     as_name = asn_db.get_as_name(asn)
@@ -809,11 +924,12 @@ async def collect_all_node_metrics() -> NodeMetrics:
     aleph_nodes = await get_aleph_nodes()
     logger.debug("Fetched node data")
 
-    # CCN and CRN metrics are measured concurrently; within each, per-node
-    # measurements are bounded by a semaphore in collect_node_metrics.
+    # CCN and CRN metrics are measured concurrently; both share one semaphore
+    # so the total number of in-flight node measurements stays bounded.
+    semaphore = asyncio.Semaphore(max(1, settings.MAX_CONCURRENT_MEASUREMENTS))
     ccn_metrics, crn_metrics = await asyncio.gather(
-        collect_all_ccn_metrics(aleph_nodes),
-        collect_all_crn_metrics(aleph_nodes),
+        collect_all_ccn_metrics(aleph_nodes, semaphore=semaphore),
+        collect_all_crn_metrics(aleph_nodes, semaphore=semaphore),
     )
     logger.debug("Fetched node metrics")
 

@@ -265,13 +265,12 @@ def measure_on_schedule(
     logging.basicConfig(level=LogLevel[log_level].value)
     if publish:
         ensure_private_key_available()
-    compute_scores(output=output, publish=publish, log_level=log_level)
+    run_measurements(output=output, publish=publish)
 
-    schedule.every(settings.DAEMON_MODE_PERIOD_HOURS).hours.at(":00").do(
-        compute_scores,
+    schedule.every(settings.METRICS_DAEMON_PERIOD_HOURS).hours.at(":00").do(
+        run_measurements,
         output=output,
         publish=publish,
-        log_level=log_level,
     )
 
     logger.debug("Running the scheduler")
