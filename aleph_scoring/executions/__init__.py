@@ -55,7 +55,7 @@ VM_TO_IGNORES = [
 ExecutionsLogKey = Literal["core_channel_nodes", "compute_resource_nodes"]
 
 CCN_AGGREGATE_PATH = (
-    "{url}api/v0/aggregates/0xa1B3bb7d2332383D96b7796B908fB7f7F3c2Be10.json"
+    "{url}api/v0/aggregates/0xF45f6F13BF2A2Eb6Afa83FCC9e530DcF238b5D74.json"
     "?keys=corechannel"
 )
 

@@ -31,7 +31,10 @@ node data and status from the official Aleph aggregate.
 |---|---|---|---|
 | Scoring publisher | `0x6dbc62ED38824BEB3eAd100738a6199ed73e19dC` | `aleph-scoring-scores` | [score messages](https://api2.aleph.im/api/v0/messages.json?addresses=0x6dbc62ED38824BEB3eAd100738a6199ed73e19dC&channels=aleph-scoring) |
 | Metrics publisher (active and official allowed sender) | `0xDBCED11DFc1b95cb6683a89e6c7beF32Facfc0F6` | `aleph-network-metrics` | [metrics messages](https://api2.aleph.im/api/v0/messages.json?addresses=0xDBCED11DFc1b95cb6683a89e6c7beF32Facfc0F6&channels=aleph-scoring) |
-| Node data and status source | `0xa1B3bb7d2332383D96b7796B908fB7f7F3c2Be10` | `corechannel` aggregate | [node data](https://official.aleph.cloud/api/v0/aggregates/0xa1B3bb7d2332383D96b7796B908fB7f7F3c2Be10.json?keys=corechannel) |
+| Node data source (CCN/CRN list) | `0xF45f6F13BF2A2Eb6Afa83FCC9e530DcF238b5D74` | `corechannel` aggregate | [node data](https://official.aleph.cloud/api/v0/aggregates/0xF45f6F13BF2A2Eb6Afa83FCC9e530DcF238b5D74.json?keys=corechannel) |
+
+Node status (`active`, `inactive`, `dead`) is derived from the allowed metrics
+posts above; it does not use a separate status address.
 
 ## Update the report
 

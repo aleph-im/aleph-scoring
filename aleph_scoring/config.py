@@ -9,7 +9,7 @@ from pydantic import BaseSettings, HttpUrl
 
 class Settings(BaseSettings):
     NODE_DATA_HOST: str = "https://official.aleph.cloud"
-    NODE_DATA_ADDR: str = "0xa1B3bb7d2332383D96b7796B908fB7f7F3c2Be10"
+    NODE_DATA_ADDR: str = "0xF45f6F13BF2A2Eb6Afa83FCC9e530DcF238b5D74"
 
     ALLOWED_METRICS_SENDER: List[str] = [
         "0x289670c1703551198cb16b7608fAb4946181D339",
